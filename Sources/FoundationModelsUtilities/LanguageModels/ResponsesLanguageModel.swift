@@ -18,6 +18,7 @@ public import FoundationModels
 private import CoreImage
 private import UniformTypeIdentifiers
 #endif
+import Synchronization
 
 /// A `LanguageModel` that talks to any OpenAI-compatible `/responses`
 /// endpoint, streaming results back through the Foundation Models framework.
@@ -66,6 +67,19 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
   /// reasoning streams into the transcript.
   public var reasoningEffort: String?
 
+  /// When `true`, each request runs in the endpoint's background mode
+  /// (`background: true`): generation continues server-side even if the
+  /// streaming connection drops, and the stream can be reattached through
+  /// ``StreamState/armResume(responseID:startingAfter:)``. When `false`,
+  /// the field is omitted from requests.
+  public var background: Bool
+
+  /// Live state of this model's streaming requests, shared with the caller:
+  /// the in-flight response ID, the last event sequence number, and a
+  /// one-shot resume handoff. Assign an instance to observe streams and
+  /// resume them after a drop.
+  public var streamState: StreamState?
+
   // Overridden in tests to inject a URLSession with mock protocol handlers.
   var urlSession: URLSession?
 
@@ -84,6 +98,11 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
   ///   - supportsGuidedGeneration: Whether the endpoint supports the
   ///     `text.format` JSON Schema field for structured output. Defaults to
   ///     `true`.
+  ///   - background: Whether each request runs in the endpoint's background
+  ///     mode, so generation continues server-side if the streaming
+  ///     connection drops. Defaults to `false`.
+  ///   - streamState: Live state of this model's streaming requests, shared
+  ///     with the caller. Defaults to `nil`.
   ///   - urlSessionConfiguration: An optional `URLSessionConfiguration` used
   ///     to build the `URLSession` that drives requests. Use this to tune
   ///     timeouts, proxies, or other transport settings. When `nil`, an
@@ -94,6 +113,8 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
     additionalHeaders: [String: String] = [:],
     reasoningEffort: String? = nil,
     supportsGuidedGeneration: Bool = true,
+    background: Bool = false,
+    streamState: StreamState? = nil,
     urlSessionConfiguration: URLSessionConfiguration? = nil
   ) {
     self.name = name
@@ -101,6 +122,8 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
     self.additionalHeaders = additionalHeaders
     self.reasoningEffort = reasoningEffort
     self.supportsGuidedGeneration = supportsGuidedGeneration
+    self.background = background
+    self.streamState = streamState
     self.urlSession = urlSessionConfiguration.map { URLSession(configuration: $0) }
   }
 
@@ -119,6 +142,8 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
       url: url,
       additionalHeaders: additionalHeaders,
       reasoningEffort: reasoningEffort,
+      background: background,
+      streamState: streamState,
       urlSession: urlSession
     )
   }
@@ -191,6 +216,79 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
     }
   }
 
+  /// A handle to a dropped response's event stream, used to reattach to it.
+  public struct ResumeToken: Sendable, Hashable {
+    /// The ID of the response to reattach to.
+    public var responseID: String
+
+    /// Replay events with a `sequence_number` greater than this value;
+    /// `nil` replays the stream from the beginning.
+    public var startingAfter: Int?
+
+    /// Creates a resume token.
+    public init(responseID: String, startingAfter: Int? = nil) {
+      self.responseID = responseID
+      self.startingAfter = startingAfter
+    }
+  }
+
+  /// Live state of a model's streaming requests, shared between the executor
+  /// and the caller. Thread-safe.
+  public final class StreamState: Sendable {
+    private struct Inner {
+      var responseID: String?
+      var sequenceNumber: Int?
+      var resume: ResumeToken?
+    }
+
+    private let inner = Mutex(Inner())
+
+    public init() {}
+
+    /// The ID of the response currently being generated: set when
+    /// `response.created` arrives and cleared when the response reaches a
+    /// terminal event, so it is non-nil exactly while a resumable response
+    /// may be in flight.
+    public var responseID: String? {
+      inner.withLock { $0.responseID }
+    }
+
+    /// The `sequence_number` of the most recently received stream event.
+    public var sequenceNumber: Int? {
+      inner.withLock { $0.sequenceNumber }
+    }
+
+    /// Arms a one-shot resume: the next request issued through this model
+    /// attaches to the given response's event stream
+    /// (`GET /v1/responses/{id}?stream=true`) instead of posting a new
+    /// response.
+    public func armResume(responseID: String, startingAfter: Int? = nil) {
+      inner.withLock {
+        $0.resume = ResumeToken(responseID: responseID, startingAfter: startingAfter)
+      }
+    }
+
+    fileprivate func takeResume() -> ResumeToken? {
+      inner.withLock {
+        let token = $0.resume
+        $0.resume = nil
+        return token
+      }
+    }
+
+    fileprivate func noteCreated(_ responseID: String) {
+      inner.withLock { $0.responseID = responseID }
+    }
+
+    fileprivate func noteSequence(_ sequenceNumber: Int) {
+      inner.withLock { $0.sequenceNumber = sequenceNumber }
+    }
+
+    fileprivate func noteTerminal() {
+      inner.withLock { $0.responseID = nil }
+    }
+  }
+
   /// The wire format of an error envelope returned by the responses
   /// endpoint, used internally to decode error responses before raising them
   /// as ``APIError``.
@@ -218,6 +316,8 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
       fileprivate let url: URL
       fileprivate let additionalHeaders: [String: String]
       fileprivate let reasoningEffort: String?
+      fileprivate let background: Bool
+      fileprivate let streamState: StreamState?
       fileprivate let urlSession: URLSession?
 
       public static func == (lhs: Configuration, rhs: Configuration) -> Bool {
@@ -225,6 +325,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
           && lhs.url == rhs.url
           && lhs.additionalHeaders == rhs.additionalHeaders
           && lhs.reasoningEffort == rhs.reasoningEffort
+          && lhs.background == rhs.background
       }
 
       public func hash(into hasher: inout Hasher) {
@@ -232,6 +333,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
         hasher.combine(url)
         hasher.combine(additionalHeaders)
         hasher.combine(reasoningEffort)
+        hasher.combine(background)
       }
     }
 
@@ -258,6 +360,18 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
         session: configuration.urlSession ?? URLSession(configuration: .ephemeral)
       )
 
+      // An armed resume reattaches to the dropped response's stream instead
+      // of posting a new request; the token is consumed so subsequent tool
+      // rounds post normally.
+      if let token = configuration.streamState?.takeResume() {
+        try await Self.processEvents(
+          client.resumeStream(token: token),
+          into: channel,
+          state: configuration.streamState
+        )
+        return
+      }
+
       // Translate the framework's request into the OpenAI-compatible wire format.
       let responseRequest = ResponsesClient.ResponseRequest(
         model: configuration.modelName,
@@ -265,6 +379,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
         temperature: request.generationOptions.temperature,
         topP: try request.generationOptions.samplingMode.map(topP),
         maxOutputTokens: request.generationOptions.maximumResponseTokens,
+        background: configuration.background ? true : nil,
         tools: request.enabledToolDefinitions.map { tool in
           ResponsesClient.Tool(
             name: tool.name,
@@ -298,13 +413,15 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
       // Stream the response back into the framework via `channel`.
       try await Self.processEvents(
         client.streamResponse(request: responseRequest),
-        into: channel
+        into: channel,
+        state: configuration.streamState
       )
     }
 
     private static func processEvents<EventSequence: AsyncSequence>(
       _ events: EventSequence,
-      into channel: LanguageModelExecutorGenerationChannel
+      into channel: LanguageModelExecutorGenerationChannel,
+      state: ResponsesLanguageModel.StreamState?
     ) async throws where EventSequence.Element == ResponsesClient.StreamEvent {
       // Latched (call_id, name) per output_index for function calls. The
       // `response.output_item.added` event supplies them; argument deltas
@@ -322,7 +439,16 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
       let toolCallsEntryID = UUID().uuidString
 
       for try await event in events {
+        if let state, let sequenceNumber = event.sequenceNumber {
+          state.noteSequence(sequenceNumber)
+        }
+
         switch event.type {
+        case "response.created":
+          if let state, let id = event.response?.id {
+            state.noteCreated(id)
+          }
+
         case "response.output_text.delta":
           if let delta = event.delta {
             await channel.send(
@@ -415,6 +541,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
         // authoritative cumulative total overwrites `appendText`'s token
         // credits.
         case "response.completed", "response.incomplete":
+          state?.noteTerminal()
           if let usage = event.response?.usage {
             await channel.send(
               .response(
@@ -434,6 +561,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
           }
 
         case "error":
+          state?.noteTerminal()
           throw ResponsesLanguageModel.APIError(
             message: event.message ?? "Unknown error",
             type: nil,
@@ -442,6 +570,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
           )
 
         case "response.failed":
+          state?.noteTerminal()
           if let error = event.response?.error {
             throw ResponsesLanguageModel.APIError(
               message: error.message ?? "Response failed",
@@ -454,9 +583,9 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
             message: "Response failed with status \(event.response?.status ?? "failed")"
           )
 
-        // response.created, response.in_progress, response.queued,
-        // content_part.added/done, output_text.done, reasoning_summary_*,
-        // built-in-tool events, etc. carry no data the framework needs.
+        // response.in_progress, response.queued, content_part.added/done,
+        // output_text.done, reasoning_summary_*, built-in-tool events, etc.
+        // carry no data the framework needs.
         default:
           break
         }
@@ -706,13 +835,23 @@ private struct ResponsesClient {
   let headers: [String: String]
   let session: URLSession
 
-  func streamResponse(
-    request: ResponseRequest
+  func streamResponse(request: ResponseRequest) -> AsyncThrowingStream<StreamEvent, Swift.Error> {
+    events { try buildURLRequest(for: request) }
+  }
+
+  func resumeStream(
+    token: ResponsesLanguageModel.ResumeToken
+  ) -> AsyncThrowingStream<StreamEvent, Swift.Error> {
+    events { try buildResumeRequest(for: token) }
+  }
+
+  private func events(
+    _ makeRequest: @escaping @Sendable () throws -> URLRequest
   ) -> AsyncThrowingStream<StreamEvent, Swift.Error> {
     AsyncThrowingStream { continuation in
       let task = Task {
         do {
-          let urlRequest = try buildURLRequest(for: request)
+          let urlRequest = try makeRequest()
           #if canImport(Darwin)
           let (stream, response) = try await session.bytes(for: urlRequest)
           let httpResponse = response as! HTTPURLResponse
@@ -760,12 +899,15 @@ private struct ResponsesClient {
     }
   }
 
-  private func buildURLRequest(for request: ResponseRequest) throws -> URLRequest {
+  private var responsesPath: String {
     let isVersioned = baseURL.pathComponents.contains { component in
       component.wholeMatch(of: #/v\d+/#) != nil
     }
-    let endpoint = isVersioned ? "/responses" : "/v1/responses"
-    let url = baseURL.appendingPathComponent(endpoint)
+    return isVersioned ? "/responses" : "/v1/responses"
+  }
+
+  private func buildURLRequest(for request: ResponseRequest) throws -> URLRequest {
+    let url = baseURL.appendingPathComponent(responsesPath)
     var urlRequest = URLRequest(url: url)
     urlRequest.httpMethod = "POST"
     for (header, value) in headers {
@@ -775,6 +917,35 @@ private struct ResponsesClient {
     let encoder = JSONEncoder()
     urlRequest.httpBody = try encoder.encode(request)
 
+    return urlRequest
+  }
+
+  private func buildResumeRequest(
+    for token: ResponsesLanguageModel.ResumeToken
+  ) throws -> URLRequest {
+    let url = baseURL
+      .appendingPathComponent(responsesPath)
+      .appendingPathComponent(token.responseID)
+    var query = [URLQueryItem(name: "stream", value: "true")]
+    if let startingAfter = token.startingAfter {
+      query.append(URLQueryItem(name: "starting_after", value: String(startingAfter)))
+    }
+    guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+      throw ResponsesLanguageModel.RequestError.invalidRequest(
+        "Cannot build resume URL for response \(token.responseID)"
+      )
+    }
+    components.queryItems = query
+    guard let resumeURL = components.url else {
+      throw ResponsesLanguageModel.RequestError.invalidRequest(
+        "Cannot build resume URL for response \(token.responseID)"
+      )
+    }
+    var urlRequest = URLRequest(url: resumeURL)
+    urlRequest.httpMethod = "GET"
+    for (header, value) in headers {
+      urlRequest.setValue(value, forHTTPHeaderField: header)
+    }
     return urlRequest
   }
 
@@ -843,6 +1014,7 @@ private struct ResponsesClient {
     var temperature: Double?
     var topP: Double?
     var maxOutputTokens: Int?
+    var background: Bool?
     var tools: [Tool]
     var toolChoice: ToolChoice
     var text: TextConfig?
@@ -858,6 +1030,7 @@ private struct ResponsesClient {
       case temperature
       case topP = "top_p"
       case maxOutputTokens = "max_output_tokens"
+      case background
       case tools
       case toolChoice = "tool_choice"
       case text
@@ -982,6 +1155,7 @@ private struct ResponsesClient {
     let message: String?
     let code: String?
     let param: String?
+    let sequenceNumber: Int?
 
     private enum CodingKeys: String, CodingKey {
       case type
@@ -994,6 +1168,7 @@ private struct ResponsesClient {
       case message
       case code
       case param
+      case sequenceNumber = "sequence_number"
     }
   }
 
@@ -1017,6 +1192,7 @@ private struct ResponsesClient {
   /// The response object embedded in lifecycle events
   /// (`response.created` / `.completed` / `.failed` / `.incomplete`).
   struct ResponseBody: Decodable {
+    let id: String?
     let status: String?
     let usage: Usage?
     let error: ResponseError?
