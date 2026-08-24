@@ -66,6 +66,12 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
   /// reasoning streams into the transcript.
   public var reasoningEffort: String?
 
+  /// Developer-defined key-value pairs sent as the request's `metadata`
+  /// field. Use this to hand values to a proxy in front of the endpoint
+  /// alongside the payload - for example a per-turn encryption key the proxy
+  /// strips before forwarding. Empty by default, which omits the field.
+  public var metadata: [String: String]
+
   // Overridden in tests to inject a URLSession with mock protocol handlers.
   var urlSession: URLSession?
 
@@ -84,6 +90,8 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
   ///   - supportsGuidedGeneration: Whether the endpoint supports the
   ///     `text.format` JSON Schema field for structured output. Defaults to
   ///     `true`.
+  ///   - metadata: Key-value pairs sent as the request's `metadata` field.
+  ///     Defaults to empty, which omits the field.
   ///   - urlSessionConfiguration: An optional `URLSessionConfiguration` used
   ///     to build the `URLSession` that drives requests. Use this to tune
   ///     timeouts, proxies, or other transport settings. When `nil`, an
@@ -93,6 +101,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
     url: URL,
     additionalHeaders: [String: String] = [:],
     reasoningEffort: String? = nil,
+    metadata: [String: String] = [:],
     supportsGuidedGeneration: Bool = true,
     urlSessionConfiguration: URLSessionConfiguration? = nil
   ) {
@@ -100,6 +109,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
     self.url = url
     self.additionalHeaders = additionalHeaders
     self.reasoningEffort = reasoningEffort
+    self.metadata = metadata
     self.supportsGuidedGeneration = supportsGuidedGeneration
     self.urlSession = urlSessionConfiguration.map { URLSession(configuration: $0) }
   }
@@ -119,6 +129,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
       url: url,
       additionalHeaders: additionalHeaders,
       reasoningEffort: reasoningEffort,
+      metadata: metadata,
       urlSession: urlSession
     )
   }
@@ -218,6 +229,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
       fileprivate let url: URL
       fileprivate let additionalHeaders: [String: String]
       fileprivate let reasoningEffort: String?
+      fileprivate let metadata: [String: String]
       fileprivate let urlSession: URLSession?
 
       public static func == (lhs: Configuration, rhs: Configuration) -> Bool {
@@ -225,6 +237,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
           && lhs.url == rhs.url
           && lhs.additionalHeaders == rhs.additionalHeaders
           && lhs.reasoningEffort == rhs.reasoningEffort
+          && lhs.metadata == rhs.metadata
       }
 
       public func hash(into hasher: inout Hasher) {
@@ -232,6 +245,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
         hasher.combine(url)
         hasher.combine(additionalHeaders)
         hasher.combine(reasoningEffort)
+        hasher.combine(metadata)
       }
     }
 
@@ -292,7 +306,8 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
         },
         reasoning: configuration.reasoningEffort.map {
           ResponsesClient.ReasoningConfig(effort: $0)
-        }
+        },
+        metadata: configuration.metadata.isEmpty ? nil : configuration.metadata
       )
 
       // Stream the response back into the framework via `channel`.
@@ -847,6 +862,7 @@ private struct ResponsesClient {
     var toolChoice: ToolChoice
     var text: TextConfig?
     var reasoning: ReasoningConfig?
+    var metadata: [String: String]?
     var stream = true
     // Stateless: replay the full transcript as `input` every turn and never
     // reference `previous_response_id`, so don't accumulate stored responses.
@@ -862,6 +878,7 @@ private struct ResponsesClient {
       case toolChoice = "tool_choice"
       case text
       case reasoning
+      case metadata
       case stream
       case store
     }

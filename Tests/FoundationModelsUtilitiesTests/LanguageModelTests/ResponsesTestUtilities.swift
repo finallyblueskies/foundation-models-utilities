@@ -20,6 +20,7 @@ import Testing
 func makeResponsesMockModel(
   name: String = "test-model",
   headers: [String: String] = [:],
+  metadata: [String: String] = [:],
   supportsGuidedGeneration: Bool = true
 ) -> ResponsesLanguageModel {
   let config = URLSessionConfiguration.ephemeral
@@ -28,6 +29,7 @@ func makeResponsesMockModel(
     name: name,
     url: URL(string: "https://mock-responses.test/v1")!,
     additionalHeaders: headers,
+    metadata: metadata,
     supportsGuidedGeneration: supportsGuidedGeneration
   )
   model.urlSession = URLSession(configuration: config)
