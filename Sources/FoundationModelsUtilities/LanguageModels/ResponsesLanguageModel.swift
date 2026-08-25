@@ -80,6 +80,11 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
   /// resume them after a drop.
   public var streamState: StreamState?
 
+  /// Called with the ID of each response the endpoint opens
+  /// (`response.created`), on the task driving the stream. A session runs one
+  /// request per tool round, so this fires once per round.
+  public var onResponseID: (@Sendable (String) -> Void)?
+
   // Overridden in tests to inject a URLSession with mock protocol handlers.
   var urlSession: URLSession?
 
@@ -103,6 +108,8 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
   ///     connection drops. Defaults to `false`.
   ///   - streamState: Live state of this model's streaming requests, shared
   ///     with the caller. Defaults to `nil`.
+  ///   - onResponseID: Called with the ID of each response the endpoint
+  ///     opens. Defaults to `nil`.
   ///   - urlSessionConfiguration: An optional `URLSessionConfiguration` used
   ///     to build the `URLSession` that drives requests. Use this to tune
   ///     timeouts, proxies, or other transport settings. When `nil`, an
@@ -115,6 +122,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
     supportsGuidedGeneration: Bool = true,
     background: Bool = false,
     streamState: StreamState? = nil,
+    onResponseID: (@Sendable (String) -> Void)? = nil,
     urlSessionConfiguration: URLSessionConfiguration? = nil
   ) {
     self.name = name
@@ -124,6 +132,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
     self.supportsGuidedGeneration = supportsGuidedGeneration
     self.background = background
     self.streamState = streamState
+    self.onResponseID = onResponseID
     self.urlSession = urlSessionConfiguration.map { URLSession(configuration: $0) }
   }
 
@@ -144,6 +153,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
       reasoningEffort: reasoningEffort,
       background: background,
       streamState: streamState,
+      onResponseID: onResponseID,
       urlSession: urlSession
     )
   }
@@ -318,6 +328,7 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
       fileprivate let reasoningEffort: String?
       fileprivate let background: Bool
       fileprivate let streamState: StreamState?
+      fileprivate let onResponseID: (@Sendable (String) -> Void)?
       fileprivate let urlSession: URLSession?
 
       public static func == (lhs: Configuration, rhs: Configuration) -> Bool {
@@ -367,7 +378,8 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
         try await Self.processEvents(
           client.resumeStream(token: token),
           into: channel,
-          state: configuration.streamState
+          state: configuration.streamState,
+          onResponseID: configuration.onResponseID
         )
         return
       }
@@ -414,14 +426,16 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
       try await Self.processEvents(
         client.streamResponse(request: responseRequest),
         into: channel,
-        state: configuration.streamState
+        state: configuration.streamState,
+        onResponseID: configuration.onResponseID
       )
     }
 
     private static func processEvents<EventSequence: AsyncSequence>(
       _ events: EventSequence,
       into channel: LanguageModelExecutorGenerationChannel,
-      state: ResponsesLanguageModel.StreamState?
+      state: ResponsesLanguageModel.StreamState?,
+      onResponseID: (@Sendable (String) -> Void)?
     ) async throws where EventSequence.Element == ResponsesClient.StreamEvent {
       // Latched (call_id, name) per output_index for function calls. The
       // `response.output_item.added` event supplies them; argument deltas
@@ -445,8 +459,9 @@ public struct ResponsesLanguageModel: Sendable, LanguageModel {
 
         switch event.type {
         case "response.created":
-          if let state, let id = event.response?.id {
-            state.noteCreated(id)
+          if let id = event.response?.id {
+            state?.noteCreated(id)
+            onResponseID?(id)
           }
 
         case "response.output_text.delta":
