@@ -12,7 +12,6 @@
 import Foundation
 import FoundationModels
 @testable import FoundationModelsUtilities
-import Synchronization
 import Testing
 
 extension ResponsesTests {
@@ -52,37 +51,6 @@ extension ResponsesTests {
       #expect(model.capabilities.contains(.toolCalling))
       #expect(model.capabilities.contains(.reasoning))
       #expect(!model.capabilities.contains(.guidedGeneration))
-    }
-
-    @Test func `reports the id of the response it opens`() async throws {
-      ResponsesMockSSEProtocol.handler = { _ in (200, ResponsesMockSSE.text("OK")) }
-
-      let ids = Mutex<[String]>([])
-      var model = makeResponsesMockModel()
-      model.onResponseID = { id in ids.withLock { $0.append(id) } }
-      let session = LanguageModelSession(model: model)
-      let _ = try await session.respond(to: "test")
-
-      #expect(ids.withLock { $0 } == ["resp_1"])
-    }
-
-    @Test func `reports nothing when the stream opens no response`() async throws {
-      ResponsesMockSSEProtocol.handler = { _ in
-        (
-          200,
-          ResponsesMockSSE.events([
-            ("response.output_text.delta", ["delta": "OK", "item_id": "msg_1"])
-          ])
-        )
-      }
-
-      let ids = Mutex<[String]>([])
-      var model = makeResponsesMockModel()
-      model.onResponseID = { id in ids.withLock { $0.append(id) } }
-      let session = LanguageModelSession(model: model)
-      let _ = try await session.respond(to: "test")
-
-      #expect(ids.withLock { $0 }.isEmpty)
     }
   }
 }

@@ -13,7 +13,6 @@
 import Foundation
 import FoundationModels
 @testable import FoundationModelsUtilities
-import Synchronization
 import Testing
 
 extension ResponsesTests {
@@ -167,31 +166,6 @@ extension ResponsesTests {
         input.first { $0["type"] as? String == "function_call_output" }
       )
       #expect(toolOutput["call_id"] as? String == "call_xyz")
-    }
-
-    @Test func `reports a response id for every tool round`() async throws {
-      // Each round is its own request, so each opens its own response.
-      let opened = ResponsesMockSSE.events([
-        ("response.created", ["response": ["id": "resp_round_1", "status": "in_progress"]])
-      ])
-      ResponsesMockSSEProtocol.handler = ResponsesMockSSE.toolCallThenText(
-        toolCallData: opened
-          + ResponsesMockSSE.toolCall(
-            id: "fc_1",
-            callId: "call_rounds",
-            name: "get_weather",
-            argumentChunks: [#"{"location":"Paris"}"#]
-          ),
-        textResponse: "It is sunny"
-      )
-
-      let ids = Mutex<[String]>([])
-      var model = makeResponsesMockModel()
-      model.onResponseID = { id in ids.withLock { $0.append(id) } }
-      let session = LanguageModelSession(model: model, tools: [MockWeatherTool()])
-      let _ = try await session.respond(to: "Weather in Paris?")
-
-      #expect(ids.withLock { $0 } == ["resp_round_1", "resp_1"])
     }
   }
 }

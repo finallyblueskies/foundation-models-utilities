@@ -51,6 +51,28 @@ extension ResponsesTests {
       #expect(body["store"] as? Bool == false)
     }
 
+    @Test func `sends metadata in request body`() async throws {
+      ResponsesMockSSEProtocol.handler = { _ in (200, ResponsesMockSSE.text("OK")) }
+
+      let model = makeResponsesMockModel(metadata: ["turn_key": "abc"])
+      let session = LanguageModelSession(model: model)
+      let _ = try await session.respond(to: "test")
+
+      let body = try responsesRequestBody()
+      let metadata = try #require(body["metadata"] as? [String: String])
+      #expect(metadata == ["turn_key": "abc"])
+    }
+
+    @Test func `omits metadata when empty`() async throws {
+      ResponsesMockSSEProtocol.handler = { _ in (200, ResponsesMockSSE.text("OK")) }
+
+      let session = LanguageModelSession(model: makeResponsesMockModel())
+      let _ = try await session.respond(to: "test")
+
+      let body = try responsesRequestBody()
+      #expect(body["metadata"] == nil)
+    }
+
     @Test func `includes input items in request`() async throws {
       ResponsesMockSSEProtocol.handler = { _ in (200, ResponsesMockSSE.text("OK")) }
 
